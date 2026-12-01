@@ -1,8 +1,8 @@
 //+------------------------------------------------------------------+
 //|                                           BBMA_Reentry_CSAK.mq5 |
-//|  EA: Reentry M15, Konfirmasi CSAK M5                             |
+//|  EA: Reentry (default M15), Konfirmasi CSAK (default M5)         |
 //+------------------------------------------------------------------+
-#property description "Reentry M15 + konfirmasi CSAK M5 (BBMA Oma Ally OmniView)"
+#property description "Reentry + konfirmasi CSAK timeframe lebih kecil (BBMA Oma Ally OmniView)"
 #property version "1.00"
 #property tester_indicator "BBMA_Oma_Ally_OmniView\\BBMA_Oma_Ally_OmniView.ex5"
 
@@ -18,7 +18,9 @@ input int InpMaxSpreadPoints = 0;     // Max spread (points, 0 = off)
 input ulong InpMagic = 20261201;      // Magic number
 
 input group "Signal"
-input int InpReentryValidBars = 4;    // Reentry M15 berlaku N bar M15
+input ENUM_TIMEFRAMES InpSignalTF = PERIOD_M15; // Timeframe Reentry
+input ENUM_TIMEFRAMES InpConfirmTF = PERIOD_M5; // Timeframe konfirmasi CSAK
+input int InpReentryValidBars = 4;    // Reentry berlaku N bar timeframe Reentry
 input string InpIndicatorName = "BBMA_Oma_Ally_OmniView\\BBMA_Oma_Ally_OmniView"; // Indicator path
 
 //--- buffer index dari BBMA_Oma_Ally_OmniView (SetIndexBuffer)
@@ -29,11 +31,11 @@ input string InpIndicatorName = "BBMA_Oma_Ally_OmniView\\BBMA_Oma_Ally_OmniView"
 
 CTrade trade;
 
-int handleM15 = INVALID_HANDLE;
-int handleM5 = INVALID_HANDLE;
+int handleSignal = INVALID_HANDLE;
+int handleConfirm = INVALID_HANDLE;
 
-datetime lastBarM15 = 0;
-datetime lastBarM5 = 0;
+datetime lastBarSignal = 0;
+datetime lastBarConfirm = 0;
 
 //--- state reentry: 1 = buy, -1 = sell, 0 = tidak ada
 int armedDir = 0;
@@ -45,10 +47,10 @@ datetime armedUntil = 0;
 //+------------------------------------------------------------------+
 int OnInit()
 {
-   handleM15 = iCustom(_Symbol, PERIOD_M15, InpIndicatorName);
-   handleM5 = iCustom(_Symbol, PERIOD_M5, InpIndicatorName);
+   handleSignal = iCustom(_Symbol, InpSignalTF, InpIndicatorName);
+   handleConfirm = iCustom(_Symbol, InpConfirmTF, InpIndicatorName);
 
-   if (handleM15 == INVALID_HANDLE || handleM5 == INVALID_HANDLE)
+   if (handleSignal == INVALID_HANDLE || handleConfirm == INVALID_HANDLE)
    {
       Print("Indicator tidak ditemukan: ", InpIndicatorName);
       return (INIT_FAILED);
@@ -65,8 +67,8 @@ int OnInit()
 //+------------------------------------------------------------------+
 void OnDeinit(const int reason)
 {
-   IndicatorRelease(handleM15);
-   IndicatorRelease(handleM5);
+   IndicatorRelease(handleSignal);
+   IndicatorRelease(handleConfirm);
 }
 
 //+------------------------------------------------------------------+
@@ -74,44 +76,44 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTick()
 {
-   //--- 1. Reentry M15 pada bar yang sudah close
-   datetime t15 = iTime(_Symbol, PERIOD_M15, 0);
-   if (t15 != 0 && t15 != lastBarM15)
+   //--- 1. Reentry pada bar timeframe Reentry yang sudah close
+   datetime tSignal = iTime(_Symbol, InpSignalTF, 0);
+   if (tSignal != 0 && tSignal != lastBarSignal)
    {
       int dir;
-      if (ReadSignal(handleM15, PERIOD_M15, BUF_RET_SELL, BUF_RET_BUY, dir))
+      if (ReadSignal(handleSignal, InpSignalTF, BUF_RET_SELL, BUF_RET_BUY, dir))
       {
-         lastBarM15 = t15;
+         lastBarSignal = tSignal;
          if (dir != 0)
          {
             armedDir = dir;
-            armedFrom = t15;
-            armedUntil = t15 + InpReentryValidBars * PeriodSeconds(PERIOD_M15);
+            armedFrom = tSignal;
+            armedUntil = tSignal + InpReentryValidBars * PeriodSeconds(InpSignalTF);
          }
       }
    }
 
-   //--- 2. Konfirmasi CSAK M5 pada bar yang sudah close
-   datetime t5 = iTime(_Symbol, PERIOD_M5, 0);
-   if (t5 == 0 || t5 == lastBarM5)
+   //--- 2. Konfirmasi CSAK pada bar timeframe konfirmasi yang sudah close
+   datetime tConfirm = iTime(_Symbol, InpConfirmTF, 0);
+   if (tConfirm == 0 || tConfirm == lastBarConfirm)
       return;
 
    int csakDir;
-   if (!ReadSignal(handleM5, PERIOD_M5, BUF_CSAK_SELL, BUF_CSAK_BUY, csakDir))
+   if (!ReadSignal(handleConfirm, InpConfirmTF, BUF_CSAK_SELL, BUF_CSAK_BUY, csakDir))
       return;
-   lastBarM5 = t5;
+   lastBarConfirm = tConfirm;
 
    if (armedDir == 0)
       return;
 
-   if (t5 > armedUntil)
+   if (tConfirm > armedUntil)
    {
       armedDir = 0;
       return;
    }
 
-   // CSAK M5 harus terjadi setelah candle reentry M15 close
-   if (t5 - PeriodSeconds(PERIOD_M5) < armedFrom)
+   // CSAK harus terjadi setelah candle Reentry close
+   if (tConfirm - PeriodSeconds(InpConfirmTF) < armedFrom)
       return;
 
    if (csakDir != armedDir)
@@ -176,7 +178,8 @@ bool OpenPosition(int dir)
 {
    double slDist = InpSLPips * InpPipSize;
    double tpDist = InpTPPips * InpPipSize;
-   string comment = "Reentry M15 + CSAK M5";
+   string comment = "Reentry " + StringSubstr(EnumToString(InpSignalTF), 7) +
+                    " + CSAK " + StringSubstr(EnumToString(InpConfirmTF), 7);
 
    bool ok;
    if (dir == 1)
