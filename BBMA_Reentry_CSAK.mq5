@@ -1,8 +1,8 @@
 //+------------------------------------------------------------------+
 //|                                           BBMA_Reentry_CSAK.mq5 |
-//|  EA: Reentry (default M15), Konfirmasi CSAK (default M5)         |
+//|  EA: CSM H1 (valid jika CSAK H4) → Reentry H1 → CSAK M15         |
 //+------------------------------------------------------------------+
-#property description "Reentry + konfirmasi CSAK timeframe lebih kecil (BBMA Oma Ally OmniView)"
+#property description "CSM (valid jika CSAK di timeframe besar) → Reentry searah → konfirmasi CSAK timeframe kecil (BBMA Oma Ally OmniView)"
 #property version "1.00"
 #property tester_indicator "BBMA_Oma_Ally_OmniView\\BBMA_Oma_Ally_OmniView.ex5"
 
@@ -18,26 +18,40 @@ input int InpMaxSpreadPoints = 0;     // Max spread (points, 0 = off)
 input ulong InpMagic = 20261201;      // Magic number
 
 input group "Signal"
-input ENUM_TIMEFRAMES InpSignalTF = PERIOD_M15; // Timeframe Reentry
-input ENUM_TIMEFRAMES InpConfirmTF = PERIOD_M5; // Timeframe konfirmasi CSAK
+input ENUM_TIMEFRAMES InpHigherTF = PERIOD_H4;   // Timeframe validasi CSM (CSAK)
+input ENUM_TIMEFRAMES InpSignalTF = PERIOD_H1;   // Timeframe CSM & Reentry
+input ENUM_TIMEFRAMES InpConfirmTF = PERIOD_M15; // Timeframe konfirmasi CSAK
+input int InpTrendLookback = 200;     // Bangun state dari N bar ke belakang
 input string InpIndicatorName = "BBMA_Oma_Ally_OmniView\\BBMA_Oma_Ally_OmniView"; // Indicator path
 
 //--- buffer index dari BBMA_Oma_Ally_OmniView (SetIndexBuffer)
 #define BUF_CSAK_SELL 14
 #define BUF_CSAK_BUY 15
+#define BUF_CSM_SELL 18 // CS Momentum Sell (close <= Lower BB)
+#define BUF_CSM_BUY 19  // CS Momentum Buy (close >= Upper BB)
 #define BUF_RET_SELL 20
 #define BUF_RET_BUY 21
 
 CTrade trade;
 
+int handleHigher = INVALID_HANDLE;
 int handleSignal = INVALID_HANDLE;
 int handleConfirm = INVALID_HANDLE;
 
 datetime lastBarSignal = 0;
 datetime lastBarConfirm = 0;
 
-//--- state reentry: 1 = buy, -1 = sell, 0 = tidak ada
-//--- aktif sampai posisi dibuka atau batal oleh CSAK berlawanan arah
+//--- arah: 1 = buy, -1 = sell, 0 = tidak ada
+//--- CSM yang menunggu candle timeframe besar close
+int pendingDir = 0;
+datetime pendingHigherOpen = 0;
+
+//--- setup aktif dari CSM valid; batal oleh CSAK berlawanan di timeframe CSM
+int trendDir = 0;
+datetime trendFrom = 0;
+bool trendReady = false;
+
+//--- Reentry yang menunggu konfirmasi CSAK
 int armedDir = 0;
 datetime armedFrom = 0;
 
@@ -46,10 +60,11 @@ datetime armedFrom = 0;
 //+------------------------------------------------------------------+
 int OnInit()
 {
+   handleHigher = iCustom(_Symbol, InpHigherTF, InpIndicatorName);
    handleSignal = iCustom(_Symbol, InpSignalTF, InpIndicatorName);
    handleConfirm = iCustom(_Symbol, InpConfirmTF, InpIndicatorName);
 
-   if (handleSignal == INVALID_HANDLE || handleConfirm == INVALID_HANDLE)
+   if (handleHigher == INVALID_HANDLE || handleSignal == INVALID_HANDLE || handleConfirm == INVALID_HANDLE)
    {
       Print("Indicator tidak ditemukan: ", InpIndicatorName);
       return (INIT_FAILED);
@@ -66,6 +81,7 @@ int OnInit()
 //+------------------------------------------------------------------+
 void OnDeinit(const int reason)
 {
+   IndicatorRelease(handleHigher);
    IndicatorRelease(handleSignal);
    IndicatorRelease(handleConfirm);
 }
@@ -75,20 +91,15 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTick()
 {
-   //--- 1. Reentry pada bar timeframe Reentry yang sudah close
+   //--- 1. CSM, validasi dan Reentry pada bar timeframe CSM yang sudah close
    datetime tSignal = iTime(_Symbol, InpSignalTF, 0);
    if (tSignal != 0 && tSignal != lastBarSignal)
    {
-      int dir;
-      if (ReadSignal(handleSignal, InpSignalTF, BUF_RET_SELL, BUF_RET_BUY, dir))
-      {
+      if (!trendReady && ReplayHistory())
+         trendReady = true;
+
+      if (trendReady && ProcessSignalBar(1, true))
          lastBarSignal = tSignal;
-         if (dir != 0)
-         {
-            armedDir = dir;
-            armedFrom = tSignal;
-         }
-      }
    }
 
    //--- 2. Konfirmasi CSAK pada bar timeframe konfirmasi yang sudah close
@@ -108,13 +119,6 @@ void OnTick()
    if (tConfirm - PeriodSeconds(InpConfirmTF) < armedFrom)
       return;
 
-   // CSAK berlawanan arah membatalkan Reentry
-   if (csakDir == -armedDir)
-   {
-      armedDir = 0;
-      return;
-   }
-
    if (csakDir != armedDir)
       return;
 
@@ -129,18 +133,119 @@ void OnTick()
 }
 
 //+------------------------------------------------------------------+
-//| Baca sinyal sell/buy pada bar close terakhir (shift 1)           |
+//| Bangun state CSM dari histori (tanpa membuka Reentry)            |
+//+------------------------------------------------------------------+
+bool ReplayHistory()
+{
+   pendingDir = 0;
+   trendDir = 0;
+   armedDir = 0;
+
+   int from = MathMin(InpTrendLookback, Bars(_Symbol, InpSignalTF) - 1);
+   for (int s = from; s >= 2; s--)
+   {
+      if (!ProcessSignalBar(s, false))
+         return (false);
+   }
+   return (true);
+}
+
+//+------------------------------------------------------------------+
+//| Proses satu bar timeframe CSM yang sudah close                   |
+//| allowArm = false saat replay histori                             |
+//+------------------------------------------------------------------+
+bool ProcessSignalBar(int shift, bool allowArm)
+{
+   datetime barOpen = iTime(_Symbol, InpSignalTF, shift);
+   if (barOpen == 0)
+      return (false);
+   datetime barClose = barOpen + PeriodSeconds(InpSignalTF);
+
+   int csak, csm, ret;
+   if (!ReadSignal(handleSignal, InpSignalTF, BUF_CSAK_SELL, BUF_CSAK_BUY, csak, shift))
+      return (false);
+   if (!ReadSignal(handleSignal, InpSignalTF, BUF_CSM_SELL, BUF_CSM_BUY, csm, shift))
+      return (false);
+   if (!ReadSignal(handleSignal, InpSignalTF, BUF_RET_SELL, BUF_RET_BUY, ret, shift))
+      return (false);
+
+   //--- hitung state baru dulu, simpan setelah semua data terbaca
+   int newTrend = trendDir;
+   int newArmed = armedDir;
+   int newPending = pendingDir;
+   datetime newPendingOpen = pendingHigherOpen;
+
+   // CSAK berlawanan setelah CSM membatalkan setup, Reentry dan CSM pending
+   if (csak != 0)
+   {
+      if (csak == -newTrend)
+      {
+         newTrend = 0;
+         newArmed = 0;
+      }
+      if (csak == -newPending)
+         newPending = 0;
+   }
+
+   // CSM baru menunggu candle timeframe besar tempat CSM terjadi
+   if (csm != 0)
+   {
+      int hShift = iBarShift(_Symbol, InpHigherTF, barOpen);
+      if (hShift < 0)
+         return (false);
+      newPending = csm;
+      newPendingOpen = iTime(_Symbol, InpHigherTF, hShift);
+   }
+
+   // Candle timeframe besar sudah close: CSM valid jika candle itu CSAK searah
+   bool validated = false;
+   if (newPending != 0 && barClose >= newPendingOpen + PeriodSeconds(InpHigherTF))
+   {
+      int hShift = iBarShift(_Symbol, InpHigherTF, newPendingOpen, true);
+      int higherCsak;
+      if (hShift < 1 || !ReadSignal(handleHigher, InpHigherTF, BUF_CSAK_SELL, BUF_CSAK_BUY, higherCsak, hShift))
+         return (false);
+
+      if (higherCsak == newPending)
+      {
+         if (newPending != newTrend)
+            newArmed = 0;
+         newTrend = newPending;
+         validated = true;
+      }
+      newPending = 0;
+   }
+
+   trendDir = newTrend;
+   armedDir = newArmed;
+   pendingDir = newPending;
+   pendingHigherOpen = newPendingOpen;
+   if (validated)
+      trendFrom = barClose;
+
+   // Reentry searah setelah CSM valid
+   if (allowArm && ret != 0 && ret == trendDir && barOpen >= trendFrom)
+   {
+      armedDir = ret;
+      armedFrom = barClose;
+   }
+
+   return (true);
+}
+
+//+------------------------------------------------------------------+
+//| Baca sinyal sell/buy pada bar close (default shift 1)            |
 //| dir: 1 = buy, -1 = sell, 0 = tidak ada                           |
 //+------------------------------------------------------------------+
-bool ReadSignal(int handle, ENUM_TIMEFRAMES tf, int sellBuf, int buyBuf, int &dir)
+bool ReadSignal(int handle, ENUM_TIMEFRAMES tf, int sellBuf, int buyBuf, int &dir, int shift = 1)
 {
    dir = 0;
 
    // CopyBuffer dulu: di Strategy Tester indikator baru dihitung saat datanya diminta
    double sell[1], buy[1];
-   if (CopyBuffer(handle, sellBuf, 1, 1, sell) != 1)
+   if (CopyBuffer(handle, sellBuf, shift, 1, sell) != 1)
       return (false);
-   if (CopyBuffer(handle, buyBuf, 1, 1, buy) != 1)
+   if (CopyBuffer(handle, buyBuf, shift, 1, buy) != 1)
       return (false);
 
    if (BarsCalculated(handle) < Bars(_Symbol, tf))
