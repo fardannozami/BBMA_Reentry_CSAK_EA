@@ -20,7 +20,6 @@ input ulong InpMagic = 20261201;      // Magic number
 input group "Signal"
 input ENUM_TIMEFRAMES InpSignalTF = PERIOD_M15; // Timeframe Reentry
 input ENUM_TIMEFRAMES InpConfirmTF = PERIOD_M5; // Timeframe konfirmasi CSAK
-input int InpReentryValidBars = 4;    // Reentry berlaku N bar timeframe Reentry
 input string InpIndicatorName = "BBMA_Oma_Ally_OmniView\\BBMA_Oma_Ally_OmniView"; // Indicator path
 
 //--- buffer index dari BBMA_Oma_Ally_OmniView (SetIndexBuffer)
@@ -38,9 +37,9 @@ datetime lastBarSignal = 0;
 datetime lastBarConfirm = 0;
 
 //--- state reentry: 1 = buy, -1 = sell, 0 = tidak ada
+//--- aktif sampai posisi dibuka atau batal oleh CSAK berlawanan arah
 int armedDir = 0;
 datetime armedFrom = 0;
-datetime armedUntil = 0;
 
 //+------------------------------------------------------------------+
 //| Expert initialization function                                   |
@@ -88,7 +87,6 @@ void OnTick()
          {
             armedDir = dir;
             armedFrom = tSignal;
-            armedUntil = tSignal + InpReentryValidBars * PeriodSeconds(InpSignalTF);
          }
       }
    }
@@ -106,15 +104,16 @@ void OnTick()
    if (armedDir == 0)
       return;
 
-   if (tConfirm > armedUntil)
+   // CSAK harus terjadi setelah candle Reentry close
+   if (tConfirm - PeriodSeconds(InpConfirmTF) < armedFrom)
+      return;
+
+   // CSAK berlawanan arah membatalkan Reentry
+   if (csakDir == -armedDir)
    {
       armedDir = 0;
       return;
    }
-
-   // CSAK harus terjadi setelah candle Reentry close
-   if (tConfirm - PeriodSeconds(InpConfirmTF) < armedFrom)
-      return;
 
    if (csakDir != armedDir)
       return;
